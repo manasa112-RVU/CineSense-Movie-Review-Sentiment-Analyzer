@@ -307,6 +307,9 @@ THIS_WEEK_FILE = DATA_DIR / "this_week.csv"   # your list of this week's release
 MY_MOVIES_FILE = DATA_DIR / "my_movies.csv"   # optional: films YOU add (title, language, release_date, poster)
 POSTER_DIR = ROOT / "posters"                 # optional: poster image files for my_movies.csv
 LIVE_TTL = 12 * 3600
+AUTO_VIDEOS = 5           # videos read per film when comments are collected automatically
+AUTO_COMMENTS = 150       # comments read per video (comment requests cost almost no quota)
+TOPUP_BELOW = 30          # a film with fewer saved comments than this gets one extra collection attempt
 MIN_COMMENTS = 15          # a released film appears on Home only if it has at least this many audience comments
 MAX_NEW_CHECKS = 8        # films checked for comments per Home load (each costs ~100 YouTube quota units)
 MIN_GRID = 6              # never leave the main grid with fewer films than this
@@ -1131,6 +1134,95 @@ def emoji_polarity(text: str):
     return None, pos, neg
 
 
+# ---- Hindi written in English letters (Hinglish): small word list on top of the English model ----
+HINGLISH_POS = {"acha", "achha", "accha", "achi", "achhi", "acchi", "badhiya", "badiya", "mast", "zabardast", "jabardast",
+                "shandaar", "shaandaar", "kamaal", "lajawab", "behtareen", "behtarin", "bemisaal", "dhansu", "mazedaar",
+                "maza", "mazaa", "maja", "pasand", "pyaara", "pyara", "sundar", "jhakaas", "umda", "bindaas",
+                # Tamil
+                "nalla", "nalladhu", "semma", "sema", "arumai", "kalakkal", "kalakal",
+                # Telugu
+                "bagundi", "baagundi", "bagunnadi", "adhirindi", "adirindi", "kummesaru",
+                # Kannada
+                "chennagide", "chennagi", "sakkath", "sakkat", "kidu", "bombat", "chandavide",
+                # Malayalam
+                "kollam", "adipoli", "poli", "pwoli", "thakarthu", "gambheeram", "nannayitund", "nannayittund",
+                # Bengali, Marathi, Gujarati, Punjabi
+                "bhalo", "valo", "darun", "oshadharon", "osadharon", "chhan", "bhannat", "zakkas", "zakas",
+                "saras", "majja", "mazza", "vadiya", "vadhiya"}
+HINGLISH_NEG = {"bura", "buri", "bekar", "bekaar", "bakwas", "bakwaas", "ghatiya", "faltu", "wahiyat", "kharab",
+                "ganda", "gandi", "behuda", "dabba",
+                "mokka", "mokkai", "kevalam", "baledu", "bagaledu", "chetta", "chennagilla", "kettadu",
+                "mosham", "moshamaayi", "kharap", "baje", "vait"}
+HINGLISH_NEGATORS = {"nahi", "nahin", "nhi", "nahee", "mat", "nai", "nei", "illa", "illai", "ila", "ledu", "ledhu", "kaadu", "alla"}
+
+
+def hinglish_polarity(text: str):
+    """Look for common Hindi sentiment words typed in English letters. Returns (polarity or None, words found).
+    A negator right after (or just before) the word flips it, e.g. 'acha nahi tha' is negative."""
+    tokens = re.findall(r"[a-z]+", str(text).lower())
+    score, hits = 0, []
+    for i, tok in enumerate(tokens):
+        if tok in HINGLISH_POS or tok in HINGLISH_NEG:
+            value = 1 if tok in HINGLISH_POS else -1
+            if HINGLISH_NEGATORS & set(tokens[i + 1:i + 4]) or (i > 0 and tokens[i - 1] in HINGLISH_NEGATORS):
+                value = -value
+            score += value
+            hits.append(tok)
+    if score > 0:
+        return "Positive", hits
+    if score < 0:
+        return "Negative", hits
+    return None, hits
+
+
+NATIVE_POS = ["अच्छा", "अच्छी", "अच्छे", "बढ़िया", "शानदार", "जबरदस्त", "कमाल", "बेहतरीन", "मस्त",
+              "நல்ல", "நன்றாக", "சூப்பர்", "அருமை", "செம",
+              "బాగుంది", "అద్భుతం", "సూపర్",
+              "ಚೆನ್ನಾಗಿದೆ", "ಅದ್ಭುತ", "ಸೂಪರ್", "ಸಕ್ಕತ್",
+              "കൊള്ളാം", "നന്നായി", "അടിപൊളി", "ഗംഭീരം",
+              "ভালো", "দারুণ", "অসাধারণ"]
+NATIVE_NEG = ["बुरा", "बुरी", "बकवास", "घटिया", "बेकार", "फालतू",
+              "மோசம்", "மொக்க", "கேவலம்",
+              "బాగాలేదు", "చెత్త", "వేస్ట్",
+              "ಚೆನ್ನಾಗಿಲ್ಲ", "ಕೆಟ್ಟ", "ವೇಸ್ಟ್",
+              "മോശം",
+              "খারাপ", "বাজে", "ফালতু"]
+NATIVE_NEGATORS = ["नहीं", "नही", "இல்லை", "இல்ல", "లేదు", "కాదు", "ಇಲ್ಲ", "അല്ല", "ഇല്ല", "নয়", "নেই"]
+
+
+def native_polarity(text: str):
+    """Same idea for words written in Indian scripts: find known sentiment words, flip them if a negator follows."""
+    work = str(text)
+    taken: list[tuple[int, int]] = []
+    score, hits = 0, []
+    for polarity, terms in ((-1, NATIVE_NEG), (1, NATIVE_POS)):
+        for term in sorted(terms, key=len, reverse=True):
+            for m in re.finditer(re.escape(term), work):
+                if any(a < m.end() and m.start() < b for a, b in taken):
+                    continue
+                taken.append((m.start(), m.end()))
+                after = work[m.end(): m.end() + 15]
+                value = -polarity if any(n in after for n in NATIVE_NEGATORS) else polarity
+                score += value
+                hits.append(term)
+    return ("Positive" if score > 0 else "Negative" if score < 0 else None), hits
+
+
+def hinglish_adjust(text: str, label: str, score: float, route: str = "english"):
+    """Correct the English model when it misreads simple Hindi-in-English-letters sentiment words."""
+    polarity, hits = native_polarity(text) if route == "multi" else hinglish_polarity(text)
+    if not polarity or polarity == label:
+        return label, score, ""
+    words = ", ".join(hits[:3])
+    what = "Indian-language words" if route == "multi" else "Indian-language words typed in English letters"
+    model_name = "multilingual model" if route == "multi" else "English model"
+    if label == "Neutral":
+        return polarity, score, (f"{what} (\u201c{words}\u201d) read {polarity.lower()}, "
+                                 "so the label was corrected from Neutral.")
+    return "Neutral", score, (f"{what} (\u201c{words}\u201d) read {polarity.lower()} but the {model_name} said "
+                              f"{label.lower()}; the conflicting signals give Neutral.")
+
+
 def emoji_breakdown(text: str) -> list[dict]:
     rows = []
     for item in emoji.emoji_list(text):
@@ -1201,9 +1293,13 @@ def analyse_core(texts: list[str], models) -> list[dict]:
         model_label = label
         reasons, parts = [], []
         sig = emos[i]
+        label, score, note = hinglish_adjust(prepared[i], label, score, infos[i]["route"])
+        if note:
+            reasons.append(note)
 
         for j, clause in enumerate(clauses.get(i, [])):
             c_label, c_score = predictions[(i, j)]
+            c_label, c_score, _ = hinglish_adjust(clause, c_label, c_score)
             parts.append({"Part of review": clause, "Sentiment": c_label, "Score %": round(c_score * 100, 1)})
         strong = {p["Sentiment"] for p in parts if p["Sentiment"] != "Neutral" and p["Score %"] >= 60}
         if {"Positive", "Negative"} <= strong:
@@ -1252,7 +1348,8 @@ BATCH = 48
 
 
 def _analysis_key(text) -> str:
-    return hashlib.md5(f"{ANALYSIS_VERSION}|{text}".encode("utf-8")).hexdigest()[:20]
+    version = ANALYSIS_VERSION + ("h" if (hinglish_polarity(str(text))[0] or native_polarity(str(text))[0]) else "")   # only Hinglish comments are re-analysed
+    return hashlib.md5(f"{version}|{text}".encode("utf-8")).hexdigest()[:20]
 
 
 @st.cache_data(show_spinner=False)
@@ -1364,7 +1461,7 @@ def _style_axes(fig, ax):
     ax.yaxis.label.set_color("#e9e0f8")
 
 
-def chart_donut(counts: dict, title: str, size: float = 5):
+def chart_donut(counts: dict, title: str, size: float = 5, show_total: bool = True):
     values = [counts[k] for k in ORDER]
     fig, ax = plt.subplots(figsize=(size, size * 0.85))
     fig.patch.set_facecolor(BG)
@@ -1372,8 +1469,9 @@ def chart_donut(counts: dict, title: str, size: float = 5):
            autopct=lambda p: f"{p:.0f}%" if p >= 4 else "", pctdistance=0.79,
            wedgeprops={"width": 0.42, "edgecolor": BG, "linewidth": 2},
            textprops={"color": "#120d1c", "fontweight": "bold"})
-    ax.text(0, 0.06, f"{sum(values):,}", ha="center", va="center", color="white", fontsize=22, fontweight="bold")
-    ax.text(0, -0.2, "comments", ha="center", va="center", color="#bfb0d8", fontsize=10)
+    if show_total:
+        ax.text(0, 0.06, f"{sum(values):,}", ha="center", va="center", color="white", fontsize=22, fontweight="bold")
+        ax.text(0, -0.2, "comments", ha="center", va="center", color="#bfb0d8", fontsize=10)
     ax.set_title(title, color="white", fontsize=11)
     ax.legend(ORDER, loc="lower center", ncol=3, frameon=False, labelcolor="#e9e0f8", bbox_to_anchor=(0.5, -0.08))
     st.pyplot(fig)
@@ -1444,13 +1542,14 @@ def comment_card(item: dict) -> str:
             f'{reason}<div class="cm-src">{src}</div></div>')
 
 
-def show_comment_list(df: pd.DataFrame, key: str):
+def show_comment_list(df: pd.DataFrame, key: str, show_counts: bool = True):
     """Sentiment filter + limited list of comment cards."""
     c1, c2 = st.columns([2, 1])
     chosen = c1.multiselect("Filter by sentiment", ORDER, default=ORDER, key=f"{key}_sent")
     limit = c2.selectbox("Comments to show", [10, 25, 50, 100], key=f"{key}_limit")
     view = df[df["sentiment"].isin(chosen)]
-    st.caption(f"Showing {min(limit, len(view))} of {len(view)} matching comments.")
+    if show_counts:
+        st.caption(f"Showing {min(limit, len(view))} of {len(view)} matching comments.")
     for item in view.head(limit).to_dict("records"):
         md_html(comment_card(item))
 
@@ -1763,9 +1862,9 @@ def auto_collect_comments(title: str, release_ts, language: str = "", strict_onl
         if not videos:
             return "no_videos", "No videos matching this exact title were found yet (searched reviews, then reactions and trailers)."
         rows = []
-        for vid in videos[:3]:
+        for vid in videos[:AUTO_VIDEOS]:
             try:
-                comments, _ = yt_fetch_comments(vid["video_id"], 50, key)
+                comments, _ = yt_fetch_comments(vid["video_id"], AUTO_COMMENTS, key)
             except YouTubeError as exc:
                 if any(f in " ".join(exc.reasons).lower() or f in exc.message.lower() for f in FATAL_YT):
                     raise
@@ -1937,6 +2036,14 @@ def render_movie_analysis(title: str, prefix: str, release_ts=None, language: st
             with st.expander("Owner view: setup note", expanded=True):
                 render_key_doctor(prefix, attempts[k][1])
         return
+    if len(sub) < TOPUP_BELOW and get_youtube_key():                 # few comments saved: try once to collect more
+        topups = st.session_state.setdefault("topups", set())
+        if movie_key(title) not in topups:
+            topups.add(movie_key(title))
+            with st.spinner("Loading more audience comments..."):
+                status, _ = auto_collect_comments(title, release_ts, language)
+            if status == "ok":
+                st.rerun()
     try:
         results = analyse_cached(sub["comment"].tolist(), f"Analysing audience response for {title}")
     except ModelError as exc:
@@ -1945,20 +2052,12 @@ def render_movie_analysis(title: str, prefix: str, release_ts=None, language: st
         return
     sub = attach_results(sub, results)
     counts = count_labels(sub["sentiment"])
-    total = sum(counts.values())
     st.markdown("#### Audience response")
-    left, right = st.columns([3, 2])
-    with left:
-        chart_donut(counts, f"{title}", size=5.2)
-    with right:
-        for lab in ORDER:
-            pct = counts[lab] / total * 100 if total else 0
-            md_html(f'<div class="card" style="padding:12px 16px;margin-bottom:10px;"><span class="pill pill-{lab}">{lab}</span>'
-                    f'<div style="font-size:1.7rem;font-weight:800;color:#fff;margin-top:6px;">{pct:.1f}%</div>'
-                    f'<div class="small">{counts[lab]:,} comments</div></div>')
-    md_html(f'<div class="card"><h4>Summary</h4><div>{safe(audience_summary(counts, title))}</div></div>')
+    _, middle, _ = st.columns([1, 3, 1])
+    with middle:
+        chart_donut(counts, f"{title}", size=5.6, show_total=False)      # pie chart only: no counts, no side cards
     st.markdown("#### What viewers are saying")
-    show_comment_list(sub.assign(video_title="", channel="", video_url="", comment_url=""), f"{prefix}_cm")
+    show_comment_list(sub.assign(video_title="", channel="", video_url="", comment_url=""), f"{prefix}_cm", show_counts=False)
 
 
 def render_selected_panel(prefix: str, offer_explorer: bool):
@@ -2324,7 +2423,8 @@ elif page == "Review Analyzer":
             st.dataframe(pd.DataFrame(res["parts"]), hide_index=True)
         st.caption("The score is the model's confidence in its own prediction, not a measure of accuracy. "
                    "Sarcasm, slang, code-mixed text and romanised Indian languages (e.g. Hindi typed in English letters) "
-                   "are often misread, because romanised text is routed to the English model.")
+                   "are often misread, because romanised text is routed to the English model. A small word list corrects some common "
+                   "Hindi words typed in English letters, but it is not complete.")
 
 
 # =========================================================
