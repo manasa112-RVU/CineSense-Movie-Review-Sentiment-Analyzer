@@ -1,4 +1,29 @@
-.venv/
+
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+venv/
+.env
+
+# Secrets
 .streamlit/secrets.toml
+
+# Generated data and cache files
+data/analysis_cache.csv
+data/comment_attempts.csv
+data/poster_cache.csv
+data/poster_cache_*.csv
+data/live_catalogue*.csv
+data/release_calendar*.csv
+data/sentiment_results.csv
+data/cleaned_youtube_comments.csv
+data/youtube_comments.csv
+data/youtube_comments_verified.csv
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
